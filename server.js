@@ -42,7 +42,7 @@ function load() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) { /* seed below */ }
   const db = {
     users: [{ id: 'u_owner', role: 'owner', name: 'Jake (Owner)', email: 'owner@beerme.app',
-      pass: 'beerme123', verified: true, licenseStatus: 'n/a', licenseImg: '', photo: '', phone: '', createdAt: nowISO() }],
+      pass: 'beerme123', verified: true, status: 'active', licenseStatus: 'n/a', licenseImg: '', photo: '', phone: '', createdAt: nowISO() }],
     orders: [], messages: [], withdrawals: [], support: [], tokens: {}, seq: 1001
   };
   save(db); return db;
@@ -52,6 +52,15 @@ let DB = load();
 
 function event(text) {
   const line = JSON.stringify({ at: nowISO(), text });
+  fs.appendFileSync(EVENTS_FILE, line + '\n');
+  console.log('[event]', text);
+}
+/* An event that also carries a full outbound email (recipient/subject/body)
+   in the same events.jsonl outbox. A mail relay reads these records and
+   delivers them; until a relay + mail provider are connected, the record
+   is the queued email — written the moment the triggering event happens. */
+function eventMail(type, to, subject, body, text) {
+  const line = JSON.stringify({ at: nowISO(), type, email: { to, subject, body }, text });
   fs.appendFileSync(EVENTS_FILE, line + '\n');
   console.log('[event]', text);
 }
@@ -117,7 +126,7 @@ const server = http.createServer(async (req, res) => {
       if (!b.name || !b.email || !b.pass || !['customer', 'runner'].includes(b.role)) return send(res, 400, { error: 'name, email, pass, role (customer|runner) required' });
       if (DB.users.some(u => u.email === String(b.email).toLowerCase())) return send(res, 409, { error: 'email already registered' });
       const u = { id: uid('u'), role: b.role, name: b.name, email: String(b.email).toLowerCase(), pass: b.pass,
-        verified: false, verifyCode: String(Math.floor(100000 + Math.random() * 900000)),
+        verified: false, status: 'active', verifyCode: String(Math.floor(100000 + Math.random() * 900000)),
         licenseStatus: b.role === 'runner' ? 'none' : 'n/a', licenseImg: '', photo: '', phone: '', createdAt: nowISO() };
       DB.users.push(u); save(DB);
       event(`New ${u.role} signed up: ${u.name} (${u.email}) - verification pending.`);
@@ -135,6 +144,7 @@ const server = http.createServer(async (req, res) => {
       const b = await body(req);
       const u = DB.users.find(x => x.email === String(b.email || '').toLowerCase());
       if (!u || u.pass !== b.pass) return send(res, 401, { error: 'bad credentials' });
+      if (u.status === 'suspended') return send(res, 403, { error: 'account suspended - contact BEERME Customer Service' });
       const token = uid('tok_');
       DB.tokens[token] = u.id; save(DB);
       return send(res, 200, { token, user: pubUser(u) });
@@ -162,7 +172,7 @@ const server = http.createServer(async (req, res) => {
       const b = await body(req);
       const amt = Math.round(parseFloat(b.amount) * 100) / 100;
       if (isNaN(amt) || amt < 10) return send(res, 400, { error: 'minimum withdrawal is $10' });
-      const gross = DB.orders.filter(o => o.runnerId === me.id && o.status === 'completed')
+      const gross = DB.orders.filter(o => o.runnerId === me.id && o.status === 'completed' && !o.refunded)
         .reduce((s, o) => s + runnerPay(o).mid + (o.tip || 0), 0);
       const withdrawn = (DB.withdrawals || []).filter(w => w.runnerId === me.id).reduce((s, w) => s + w.amount, 0);
       const balance = Math.round((gross - withdrawn) * 100) / 100;
@@ -237,6 +247,7 @@ const server = http.createServer(async (req, res) => {
         return done(`Order ${o.code} cancelled by customer ${o.customerName} (was still open) - $${o.price} refunded.`);
       }
       if (action === 'accept' && req.method === 'POST') {
+        if (me.status === 'suspended') return send(res, 403, { error: 'account suspended' });
         if (me.role !== 'runner' || !['approved', 'submitted'].includes(me.licenseStatus)) return send(res, 403, { error: 'licensed runners only' });
         if (o.status !== 'open') return send(res, 409, { error: 'already taken' });
         o.status = 'accepted'; o.runnerId = me.id; o.runnerName = me.name;
@@ -298,6 +309,44 @@ const server = http.createServer(async (req, res) => {
       let lines = [];
       try { lines = fs.readFileSync(EVENTS_FILE, 'utf8').trim().split('\n').slice(-100).map(l => JSON.parse(l)); } catch (e) {}
       return send(res, 200, { events: lines });
+    }
+    if (url.pathname === '/admin/dispute' && req.method === 'POST') {
+      /* Owner resolves a no-service dispute (filed via a support message that
+         references the order). UPHELD: customer refunded in full; if a runner
+         had accepted the job, that runner is SUSPENDED (no-show rule) and
+         their tokens are revoked. NOT UPHELD: dispute closed, nothing changes. */
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const b = await body(req);
+      const o = DB.orders.find(x => x.id === b.orderId || x.code === b.orderCode);
+      if (!o) return send(res, 404, { error: 'no such order' });
+      if (b.decision === 'upheld') {
+        o.disputeStatus = 'upheld';
+        o.refunded = true;
+        o.refundNote = 'Refunded in full - no-service claim upheld by owner review.';
+        if (o.status !== 'completed') { o.status = 'cancelled'; o.cancelReason = 'No-service dispute upheld - customer refunded in full.'; }
+        let suspendedRunner = null;
+        if (o.runnerId) {
+          const r = DB.users.find(x => x.id === o.runnerId);
+          if (r) {
+            r.status = 'suspended'; suspendedRunner = r;
+            for (const t of Object.keys(DB.tokens)) if (DB.tokens[t] === r.id) delete DB.tokens[t];
+          }
+        }
+        save(DB);
+        event(`Dispute UPHELD on order ${o.code}: customer ${o.customerName} refunded $${o.price}.` + (suspendedRunner ? ` Runner ${suspendedRunner.name} SUSPENDED PERMANENTLY (accepted the job, no service).` : ''));
+        if (suspendedRunner) {
+          eventMail('runner_suspended', suspendedRunner.email,
+            'Your BEERME Beer Runner account has been suspended',
+            `Hi ${suspendedRunner.name},\n\nYour BEERME Beer Runner account (${suspendedRunner.email}) has been suspended.\n\nReason: you accepted job ${o.code} and did not show up. The customer reported receiving no service, and that claim was confirmed on review. Accepting a job is a confirmed commitment, and a no-show is a violation of BEERME's rules.\n\nThis suspension is PERMANENT. The account cannot be reinstated, and there is no appeal process.\n\n- BEERME Tampa`,
+            `Suspension email queued for runner ${suspendedRunner.name} (${suspendedRunner.email}) - account permanently suspended (no-show on order ${o.code}).`);
+        }
+        return send(res, 200, { order: pubOrder(o), suspendedRunner: suspendedRunner ? suspendedRunner.name : null });
+      }
+      o.disputeStatus = 'closed';
+      o.refundNote = 'No-service claim reviewed and not upheld - dispute closed.';
+      save(DB);
+      event(`Dispute on order ${o.code} closed - claim not upheld.`);
+      return send(res, 200, { order: pubOrder(o) });
     }
     if (url.pathname === '/admin/license' && req.method === 'POST') {
       if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
