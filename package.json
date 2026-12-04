@@ -1,0 +1,1 @@
+{"description":"BEERME live backend API — accounts, orders, messages, support, events outbox.","engines":{"node":">=18"},"main":"server.js","name":"beerme-backend","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
