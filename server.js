@@ -89,6 +89,7 @@ function load() {
     db = {
       users: [{ id: 'u_owner', role: 'owner', name: 'Jake (Owner)', email: 'owner@beerme.app',
         pass: 'beerme123', verified: true, status: 'active', licenseStatus: 'n/a', licenseImg: '', photo: '', phone: '', address: '', createdAt: nowISO(),
+        idStatus: 'n/a', idImg: '', idDob: null, idAi: { verdict: null, notes: '', checkedAt: null },
         licenseAi: { verdict: null, notes: '', checkedAt: null } }],
       orders: [], messages: [], withdrawals: [], support: [], tokens: {}, seq: 1001,
       settings: { taxPayer: { name: 'BEERME', address: '', ein: '' } }
@@ -98,6 +99,16 @@ function load() {
   /* Migrate older data files: guarantee the tax payer settings block exists. */
   if (!db.settings) db.settings = {};
   if (!db.settings.taxPayer) db.settings.taxPayer = { name: 'BEERME', address: '', ein: '' };
+  /* Migrate older data files: guarantee the customer age-verification
+     fields exist on every user (v3.5). Customers start at 'none'; runners
+     and the owner are 'n/a' (their gate is the bartending license). */
+  for (const u of db.users) {
+    if (u.idStatus === undefined) u.idStatus = u.role === 'customer' ? 'none' : 'n/a';
+    if (u.idImg === undefined) u.idImg = '';
+    if (u.idDob === undefined) u.idDob = null;
+    if (!u.idAi) u.idAi = { verdict: null, notes: '', checkedAt: null };
+    if (!u.licenseAi) u.licenseAi = { verdict: null, notes: '', checkedAt: null };
+  }
   return db;
 }
 function save(db) { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 1)); }
@@ -151,8 +162,11 @@ setInterval(sweeps, 60000);
 
 function pubUser(u) {
   /* The encrypted SSN blob (ssnEnc) NEVER leaves the server. Callers only
-     ever see ssnLast4 + ssnOnFile. */
-  const { pass, verifyCode, ssnEnc, ...rest } = u;
+     ever see ssnLast4 + ssnOnFile. The customer's government ID photo
+     (idImg) is likewise stripped here — it is only ever returned by the
+     owner-only verification endpoints. idStatus / idAi / idDob stay: a
+     customer's own /me may show their own verification state. */
+  const { pass, verifyCode, ssnEnc, idImg, ...rest } = u;
   rest.ssnLast4 = u.ssnLast4 || null;
   rest.ssnOnFile = !!u.ssnEnc;
   return rest;
@@ -199,6 +213,8 @@ const server = http.createServer(async (req, res) => {
       const u = { id: uid('u'), role: b.role, name: b.name, email: String(b.email).toLowerCase(), pass: b.pass,
         verified: false, status: 'active', verifyCode: String(Math.floor(100000 + Math.random() * 900000)),
         licenseStatus: b.role === 'runner' ? 'none' : 'n/a', licenseImg: '', photo: '', phone: '', address: '', createdAt: nowISO(),
+        idStatus: b.role === 'customer' ? 'none' : 'n/a', idImg: '', idDob: null,
+        idAi: { verdict: null, notes: '', checkedAt: null },
         licenseAi: { verdict: null, notes: '', checkedAt: null }, ssnEnc, ssnLast4 };
       DB.users.push(u); save(DB);
       event(`New ${u.role} signed up: ${u.name} (${u.email}) - verification pending.`);
@@ -246,6 +262,17 @@ const server = http.createServer(async (req, res) => {
       if (b.payoutMethod !== undefined) me.payoutMethod = b.payoutMethod;
       if (b.payoutDetail !== undefined) me.payoutDetail = b.payoutDetail;
       if (b.licenseImg) { me.licenseImg = b.licenseImg; me.licenseStatus = 'submitted'; event(`Runner ${me.name} uploaded a bartending license (pending review).`); }
+      if (b.idImg) {
+        /* Customer age verification (21+): a government ID photo, reviewed
+           with the same AI-check flow as runner licenses. Runners use the
+           license flow instead — an ID upload from a runner is refused.
+           A (re-)upload always restarts the review: status back to
+           'submitted' and any previous AI verdict cleared. */
+        if (me.role !== 'customer') return send(res, 403, { error: 'age verification ID upload is for customers only — runners use the license upload' });
+        me.idImg = b.idImg; me.idStatus = 'submitted';
+        me.idAi = { verdict: null, notes: '', checkedAt: null };
+        event(`Customer ${me.name} submitted an ID for age verification (pending review).`);
+      }
       save(DB); return send(res, 200, { user: pubUser(me) });
     }
 
@@ -303,6 +330,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/orders' && req.method === 'POST') {
       if (me.role !== 'customer') return send(res, 403, { error: 'customers only' });
+      /* Age gate (Florida law, 21+): a customer cannot book until their
+         government ID age verification has been approved by the owner. */
+      if (me.idStatus !== 'approved') return send(res, 403, { error: 'age verification required' });
       const b = await body(req);
       const p = PACKAGES[b.pkgId];
       if (!p || !b.date || !b.address) return send(res, 400, { error: 'pkgId, date, address required' });
@@ -468,6 +498,60 @@ const server = http.createServer(async (req, res) => {
       r.licenseStatus = b.status === 'approved' ? 'approved' : 'rejected'; save(DB);
       event(`Owner ${r.licenseStatus} the license for runner ${r.name}.`);
       return send(res, 200, { user: pubUser(r) });
+    }
+    if (url.pathname === '/admin/verifications' && req.method === 'GET') {
+      /* Owner-only: BOTH review queues in one response — runner bartending
+         licenses (same shape as GET /admin/runners) and customer government
+         IDs for age verification. This is one of only two places ID photos
+         and dates of birth ever leave the server (the other is the owner's
+         own decision endpoints below). Pending reviews sort first. */
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const lrank = { submitted: 0, none: 1, approved: 2, rejected: 3 };
+      const licenses = DB.users.filter(x => x.role === 'runner')
+        .map(r => ({ id: r.id, name: r.name, email: r.email, phone: r.phone || '', licenseStatus: r.licenseStatus,
+          licenseImg: r.licenseImg || '', status: r.status || 'active', createdAt: r.createdAt || '',
+          ssnOnFile: !!r.ssnEnc, ssnLast4: r.ssnLast4 || null,
+          licenseAi: r.licenseAi || { verdict: null, notes: '', checkedAt: null } }))
+        .sort((a, b) => ((lrank[a.licenseStatus] !== undefined ? lrank[a.licenseStatus] : 4) - (lrank[b.licenseStatus] !== undefined ? lrank[b.licenseStatus] : 4)) || (a.createdAt < b.createdAt ? 1 : -1));
+      const irank = { submitted: 0, rejected: 1, approved: 2 };
+      const ids = DB.users.filter(x => x.role === 'customer' && ((x.idStatus && x.idStatus !== 'none') || x.idImg || x.idDob))
+        .map(c => ({ id: c.id, name: c.name, email: c.email, photo: c.photo || '', createdAt: c.createdAt || '',
+          idStatus: c.idStatus || 'none', idImg: c.idImg || '', idDob: c.idDob || null, status: c.status || 'active',
+          idAi: c.idAi || { verdict: null, notes: '', checkedAt: null } }))
+        .sort((a, b) => ((irank[a.idStatus] !== undefined ? irank[a.idStatus] : 3) - (irank[b.idStatus] !== undefined ? irank[b.idStatus] : 3)) || (a.createdAt < b.createdAt ? 1 : -1));
+      return send(res, 200, { licenses, ids });
+    }
+    if (url.pathname === '/admin/id-ai' && req.method === 'POST') {
+      /* Owner-only: record Muse's advisory AI check of a customer's
+         government ID photo — the same pattern as /admin/license-ai. The
+         review itself happens outside the server; nothing here generates a
+         verdict. dob is the date of birth read off the ID (null when the
+         photo is too unclear to read one). Jake's approve/reject via
+         /admin/id is still the final call — the AI verdict alone does NOT
+         unlock booking. */
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const b = await body(req);
+      const c = DB.users.find(u => u.id === b.userId);
+      if (!c) return send(res, 404, { error: 'no such user' });
+      if (!['looks_valid', 'unclear', 'looks_off'].includes(b.verdict)) return send(res, 400, { error: 'verdict must be looks_valid, unclear or looks_off' });
+      c.idAi = { verdict: b.verdict, notes: String(b.notes || ''), checkedAt: nowISO() };
+      if (Object.prototype.hasOwnProperty.call(b, 'dob')) c.idDob = b.dob ? String(b.dob).slice(0, 20) : null;
+      save(DB);
+      event(`AI age-verification check for customer ${c.name}: ${b.verdict}`);
+      return send(res, 200, { user: pubUser(c) });
+    }
+    if (url.pathname === '/admin/id' && req.method === 'POST') {
+      /* Owner approves or rejects a customer's age verification. Approval
+         is what lifts the booking gate on POST /orders. */
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const b = await body(req);
+      const c = DB.users.find(u => u.id === b.userId);
+      if (!c) return send(res, 404, { error: 'no such user' });
+      if (c.role !== 'customer') return send(res, 400, { error: 'age verification IDs belong to customers' });
+      if (!['approved', 'rejected'].includes(b.status)) return send(res, 400, { error: 'status must be approved or rejected' });
+      c.idStatus = b.status; save(DB);
+      event(`Owner ${b.status} the age verification ID for customer ${c.name}.`);
+      return send(res, 200, { user: pubUser(c) });
     }
 
     /* ---- Tax Center (owner only) ----
