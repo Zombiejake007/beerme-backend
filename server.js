@@ -42,7 +42,8 @@ function load() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) { /* seed below */ }
   const db = {
     users: [{ id: 'u_owner', role: 'owner', name: 'Jake (Owner)', email: 'owner@beerme.app',
-      pass: 'beerme123', verified: true, status: 'active', licenseStatus: 'n/a', licenseImg: '', photo: '', phone: '', createdAt: nowISO() }],
+      pass: 'beerme123', verified: true, status: 'active', licenseStatus: 'n/a', licenseImg: '', photo: '', phone: '', createdAt: nowISO(),
+      licenseAi: { verdict: null, notes: '', checkedAt: null } }],
     orders: [], messages: [], withdrawals: [], support: [], tokens: {}, seq: 1001
   };
   save(db); return db;
@@ -127,7 +128,8 @@ const server = http.createServer(async (req, res) => {
       if (DB.users.some(u => u.email === String(b.email).toLowerCase())) return send(res, 409, { error: 'email already registered' });
       const u = { id: uid('u'), role: b.role, name: b.name, email: String(b.email).toLowerCase(), pass: b.pass,
         verified: false, status: 'active', verifyCode: String(Math.floor(100000 + Math.random() * 900000)),
-        licenseStatus: b.role === 'runner' ? 'none' : 'n/a', licenseImg: '', photo: '', phone: '', createdAt: nowISO() };
+        licenseStatus: b.role === 'runner' ? 'none' : 'n/a', licenseImg: '', photo: '', phone: '', createdAt: nowISO(),
+        licenseAi: { verdict: null, notes: '', checkedAt: null } };
       DB.users.push(u); save(DB);
       event(`New ${u.role} signed up: ${u.name} (${u.email}) - verification pending.`);
       return send(res, 201, { user: pubUser(u), verifyCodeDemo: u.verifyCode });
@@ -310,6 +312,19 @@ const server = http.createServer(async (req, res) => {
       try { lines = fs.readFileSync(EVENTS_FILE, 'utf8').trim().split('\n').slice(-100).map(l => JSON.parse(l)); } catch (e) {}
       return send(res, 200, { events: lines });
     }
+    if (url.pathname === '/admin/runners' && req.method === 'GET') {
+      /* Owner-only runner directory: everyone with role 'runner', with the
+         fields the Owner Console license queue needs. Pending reviews
+         (licenseStatus 'submitted') sort first, then newest signups first. */
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const rank = { submitted: 0, none: 1, approved: 2, rejected: 3 };
+      const runners = DB.users.filter(x => x.role === 'runner')
+        .map(r => ({ id: r.id, name: r.name, email: r.email, phone: r.phone || '', licenseStatus: r.licenseStatus,
+          licenseImg: r.licenseImg || '', status: r.status || 'active', createdAt: r.createdAt || '',
+          licenseAi: r.licenseAi || { verdict: null, notes: '', checkedAt: null } }))
+        .sort((a, b) => ((rank[a.licenseStatus] !== undefined ? rank[a.licenseStatus] : 4) - (rank[b.licenseStatus] !== undefined ? rank[b.licenseStatus] : 4)) || (a.createdAt < b.createdAt ? 1 : -1));
+      return send(res, 200, { runners });
+    }
     if (url.pathname === '/admin/dispute' && req.method === 'POST') {
       /* Owner resolves a no-service dispute (filed via a support message that
          references the order). UPHELD: customer refunded in full; if a runner
@@ -347,6 +362,21 @@ const server = http.createServer(async (req, res) => {
       save(DB);
       event(`Dispute on order ${o.code} closed - claim not upheld.`);
       return send(res, 200, { order: pubOrder(o) });
+    }
+    if (url.pathname === '/admin/license-ai' && req.method === 'POST') {
+      /* Owner-only: record Muse's advisory AI check of a runner's license
+         photo (the review itself happens outside the server — nothing here
+         generates a verdict). Jake still makes the final approve/reject call
+         via /admin/license. */
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const b = await body(req);
+      const r = DB.users.find(u => u.id === b.runnerId);
+      if (!r) return send(res, 404, { error: 'no such user' });
+      if (!['looks_valid', 'unclear', 'looks_off'].includes(b.verdict)) return send(res, 400, { error: 'verdict must be looks_valid, unclear or looks_off' });
+      r.licenseAi = { verdict: b.verdict, notes: String(b.notes || ''), checkedAt: nowISO() };
+      save(DB);
+      event(`AI license check for runner ${r.name}: ${b.verdict}`);
+      return send(res, 200, { user: pubUser(r) });
     }
     if (url.pathname === '/admin/license' && req.method === 'POST') {
       if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
