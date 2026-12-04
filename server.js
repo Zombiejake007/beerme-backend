@@ -202,20 +202,24 @@ const server = http.createServer(async (req, res) => {
       const b = await body(req);
       if (!b.name || !b.email || !b.pass || !['customer', 'runner'].includes(b.role)) return send(res, 400, { error: 'name, email, pass, role (customer|runner) required' });
       if (DB.users.some(u => u.email === String(b.email).toLowerCase())) return send(res, 409, { error: 'email already registered' });
-      /* Beer Runners are 1099 independent contractors: an SSN is REQUIRED at
-         signup (used only to prepare their annual 1099-NEC). Customers are
-         never asked for one. The number is encrypted before it is stored —
-         plaintext never touches disk, logs or events. */
+      /* Beer Runners are 1099 independent contractors: BEERME needs their
+         SSN to prepare the annual 1099-NEC — but signup does NOT demand it
+         up front (Jake, 2026-12-04). The account is created from the basic
+         details alone; the SSN is collected afterwards as a post-account
+         setup step (POST /me), with its purpose explained first. If one IS
+         supplied here it is validated and encrypted exactly the same way.
+         Customers are never asked for one. Plaintext never touches disk,
+         logs or events. */
       let ssnEnc = null, ssnLast4 = null;
-      if (b.role === 'runner') {
+      if (b.role === 'runner' && b.ssn !== undefined && String(b.ssn).trim() !== '') {
         const digits = parseSSN(b.ssn);
-        if (!digits) return send(res, 400, { error: 'Beer Runners must provide a valid Social Security number (format 123-45-6789) — it is required for your 1099 tax form.' });
+        if (!digits) return send(res, 400, { error: 'That Social Security number doesn\'t look valid — use the format 123-45-6789. You can also skip it for now and add it later in your Account tab.' });
         ssnEnc = encryptSSN(digits);
         ssnLast4 = digits.slice(5);
       }
       const u = { id: uid('u'), role: b.role, name: b.name, email: String(b.email).toLowerCase(), pass: b.pass,
         verified: false, status: 'active', verifyCode: String(Math.floor(100000 + Math.random() * 900000)),
-        licenseStatus: b.role === 'runner' ? 'none' : 'n/a', licenseImg: '', photo: '', phone: '', address: '', createdAt: nowISO(),
+        licenseStatus: b.role === 'runner' ? 'none' : 'n/a', licenseImg: '', photo: '', phone: b.phone ? String(b.phone).slice(0, 40) : '', address: '', createdAt: nowISO(),
         idStatus: b.role === 'customer' ? 'none' : 'n/a', idImg: '', idDob: null,
         idAi: { verdict: null, notes: '', checkedAt: null },
         licenseAi: { verdict: null, notes: '', checkedAt: null }, ssnEnc, ssnLast4 };
