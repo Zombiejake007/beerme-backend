@@ -91,7 +91,7 @@ function load() {
         pass: 'beerme123', verified: true, status: 'active', licenseStatus: 'n/a', licenseImg: '', photo: '', phone: '', address: '', createdAt: nowISO(),
         idStatus: 'n/a', idImg: '', idDob: null, idAi: { verdict: null, notes: '', checkedAt: null },
         licenseAi: { verdict: null, notes: '', checkedAt: null } }],
-      orders: [], messages: [], withdrawals: [], support: [], tokens: {}, seq: 1001,
+      orders: [], messages: [], withdrawals: [], support: [], supportState: {}, tokens: {}, seq: 1001,
       settings: { taxPayer: { name: 'BEERME', address: '', ein: '' } }
     };
     save(db);
@@ -99,6 +99,9 @@ function load() {
   /* Migrate older data files: guarantee the tax payer settings block exists. */
   if (!db.settings) db.settings = {};
   if (!db.settings.taxPayer) db.settings.taxPayer = { name: 'BEERME', address: '', ein: '' };
+  /* Migrate older data files: per-thread Customer Service state for the
+     AI-first support inbox (v3.7) — mode/escalation per user thread. */
+  if (!db.supportState) db.supportState = {};
   /* Migrate older data files: guarantee the customer age-verification
      fields exist on every user (v3.5). Customers start at 'none'; runners
      and the owner are 'n/a' (their gate is the bartending license). */
@@ -298,6 +301,117 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { withdrawals: list });
     }
 
+    /* ================= support — AI-first inbox (v3.7) =================
+     * The BEERME Assistant (🤖) is the first responder on every Customer
+     * Service thread. It answers from the fixed knowledge base below —
+     * BEERME's real policies, matched by keyword/intent. Deterministic,
+     * no external API. A thread stays in AI mode until it escalates:
+     *   - the user asks for a human (human / agent / real person / owner…)
+     *   - the message is a complaint, refund demand or no-show report
+     *   - the assistant can't answer twice in a row
+     *   - the thread is a no-service DISPUTE (starts escalated)
+     * Once escalated, the AI goes silent on that thread. Once the OWNER
+     * replies, the thread stays human-handled until the owner hands it
+     * back via POST /support/handoff.
+     * State: DB.supportState[userId] = { mode:'ai'|'human', escalated,
+     * ownerReplied, misses, dispute }. Messages carry fromType:
+     * 'user' | 'ai' | 'owner' (older messages have no fromType — clients
+     * infer it from fromId). */
+    if (!DB.supportState) DB.supportState = {};
+    const supStateOf = (userId) => {
+      if (!DB.supportState[userId]) DB.supportState[userId] = { mode: 'ai', escalated: false, ownerReplied: false, misses: 0, dispute: false };
+      return DB.supportState[userId];
+    };
+    const supPush = (userId, fromId, fromName, fromType, text) => {
+      if (!DB.support) DB.support = [];
+      const m = { id: uid('s'), userId, fromId, fromName, fromType, text, at: nowISO(), read: false };
+      DB.support.push(m);
+      return m;
+    };
+    const aiSay = (userId, text) => supPush(userId, 'ai', 'BEERME Assistant', 'ai', text);
+    const escalateThread = (user, st, why) => {
+      const was = st.escalated;
+      st.escalated = true; st.mode = 'human'; st.misses = 0;
+      if (!was) event(`Support escalated: ${user.name} (${user.role}) needs Customer Service — ${why}.`);
+    };
+    const KB = [
+      { id: 'price', re: [/price/, /cost/, /how much/, /package/, /classic pour/, /full bar/, /\bplans?\b/],
+        a: "Here are our two packages 🍹\n• The Classic Pour — 4–5 hours, $390\n• The Full Bar Experience — 7–8 hours, $580\nBoth include 1 professional Beer Runner bartender, full mobile bar setup & breakdown, and all the mixers & garnishes. You supply the liquor and ice (there's a host list in the app). The Full Bar Experience is our best value for weddings and big events." },
+      { id: 'booking', re: [/how (does|do|to)/, /book/, /booking/, /reserve/, /order a/, /get a bartender/, /how it works/],
+        a: "Booking is easy: pick a package (Classic $390 or Full Bar $580), choose your date, time and Tampa address, and check out. A Beer Runner then claims your party from the Job Board — you'll see who accepted, message them right in the app, and track them on the way over. One heads-up: customers must verify they're 21+ with a photo ID in the Account tab before a booking can go through. If no runner accepts by 24 hours before your start time, the booking auto-cancels and you're refunded in full." },
+      { id: 'cancel', re: [/cancel/, /refund policy/, /refund/, /reschedule/, /change my (date|booking|party)/],
+        a: "Our cancellation rules:\n• Before a runner accepts: you can cancel free, any time.\n• Once a runner accepts: the booking is locked in — no cancellations and no refunds, because your runner has committed to your party.\n• If NO runner accepts by 24 hours before the start: we auto-cancel and refund you in full.\nIf something went wrong with a booking you already had, tell me what happened — or tap 'Talk to a human' and Customer Service will look into it." },
+      { id: 'payment', re: [/pay/, /paypal/, /credit card/, /debit/, /checkout/, /venmo/, /cash app/, /charged/],
+        a: "Payment happens at checkout in the app — card or PayPal. All customer payments are received through BEERME's business PayPal (" + BUSINESS_PAYPAL + "). Nothing is owed to your runner at the door for the package itself — tips are separate, and 100% of any tip goes to your runner." },
+      { id: 'liquor', re: [/liquor/, /alcohol/, /what do i (need|bring|buy)/, /suppl/, /bring/, /\bice\b/, /buy the/, /provide/],
+        a: "You supply the liquor — BEERME doesn't sell or supply alcohol. The host list: vodka (1 × 1.75L), white rum (1 × 1.75L), tequila blanco (1 × 1.75L), gin (750ml–1L), bourbon or whiskey (1 × 1.75L), triple sec (750ml) — plus 20–30 lbs of ice, don't forget the ice! 🧊 BEERME brings the mixers, ginger beer, limes and garnishes. Optional extras if you love them: dark rum, mezcal, Aperol, prosecco, beer & wine." },
+      { id: 'funds', re: [/when.*(paid|pay|money|funds)/, /get paid/, /funds/, /released/, /pending/, /hold/, /confirm/, /complete/, /auto-complete/],
+        a: "Here's how completion and pay work: when the party wraps, your runner taps Complete Job. You then confirm completion in the app — and if you don't confirm within 24 hours, the job auto-completes. Runner pay + tips stay PENDING until the job is fully completed (your confirmation, or the 24-hour auto-complete) — only then do the funds land in the runner's available BEERME PAY balance. It protects you: nobody gets paid for a job that isn't done." },
+      { id: 'runnerpay', re: [/runner pay/, /pay rate/, /per hour/, /12\.98/, /\bearn/, /salary/, /wage/, /how much.*(make|paid)/],
+        a: "Beer Runners earn $12.98/hour plus 100% of their tips — both app tips and any cash tips at the event. Pay is based on the package booked (Classic 4–5 hrs, Full Bar 7–8 hrs) and lands in the runner's BEERME PAY balance once the job is fully completed." },
+      { id: 'becomerunner', re: [/become a/, /be a runner/, /beer runner/, /work for/, /sign up as/, /apply/, /job/, /hiring/, /bartend/],
+        a: "Want to pour with us? 🍺 Create a Beer Runner account in the app (Account → sign up as a Beer Runner), verify your email, then upload a photo of your bartending license — the owner reviews it (there's an AI check first to speed things up). Once approved, you pick the gigs you want from the Job Board: $12.98/hr + 100% of tips, work on your own time. You'll need your SSN at signup — it's only used, encrypted, for your annual 1099-NEC tax form." },
+      { id: 'license', re: [/licen[cs]e/, /certif/, /approved/, /approval/, /review/],
+        a: "Beer Runners must upload a photo of their bartending license before they can take jobs. Every submission gets an AI check (we read the name, issuer and expiry off the photo) and then the owner makes the final approve/reject call in the console. If yours was rejected, re-upload a clearer, uncropped photo of the full license and it goes back into the review queue." },
+      { id: 'suspension', re: [/suspend/, /suspension/, /banned/, /kicked off/],
+        a: "The strict one: when a runner accepts a job, they've confirmed it — there's no cancelling after accepting. If a runner accepts and doesn't show up, and the customer's no-service claim is confirmed on review, the customer is refunded AND the runner's account is permanently suspended (they're emailed at the address on their account). No appeals — accepting a job is a commitment." },
+      { id: 'verify', re: [/verify/, /verification/, /\bid\b/, /\b21\b/, /age/, /driver/, /passport/],
+        a: "Florida law: customers must be 21+ and prove it before booking. In the Account tab, open 'Age verification (21+)' and upload a clear photo of your driver's license or state ID. Our AI check reads the date of birth off it, and the owner approves it — then you're unlocked to book. Your ID photo and birthdate are used only for age verification; we never sell that data." },
+      { id: 'withdraw', re: [/withdraw/, /cash out/, /payout/, /beerme pay/, /balance/, /transfer/],
+        a: "Runners: your money lives in BEERME PAY (Account tab). Completed-job pay + app tips become your Available balance once the job fully completes; request a withdrawal of $10 or more to your payout method on file (bank, PayPal or Cash App). Pending money can't be withdrawn yet — it releases the moment the job completes (customer confirms, or the 24-hour auto-complete fires)." },
+      { id: 'area', re: [/area/, /where/, /tampa/, /serve/, /location/, /come to/, /travel/],
+        a: "We serve Tampa, FL and the immediate Tampa Bay area — house parties, birthdays, weddings and events. Book with your Tampa address in the app and a local Beer Runner will claim the job. Outside Tampa? We're Tampa-only while we grow — watch this space. 🌴" },
+      { id: 'tip', re: [/tip/, /gratuity/],
+        a: "Tips: 100% of every tip goes to your Beer Runner — on top of their $12.98/hr. You can tip in the app when you confirm completion (and cash at the event is fine too). App tips are taxed like regular pay — they're included in the runner's annual 1099-NEC totals." },
+      { id: 'drinks', re: [/drink/, /menu/, /cocktail/, /margarita/, /mojito/, /recipe/],
+        a: "Our house menu has 9 drinks: Moscow Mule, Classic Margarita, Mojito, Old Fashioned, Cosmopolitan, Whiskey Sour, Rum Punch, Tequila Sunrise and Cucumber Gin Cooler. 🍸 Runners carry the full recipes in the app (Account → Drink Menu) — and they'll happily work with the liquor you've got on hand." },
+      { id: 'secondrunner', re: [/second runner/, /2 runners/, /two runners/, /another runner/, /big party/, /guests/, /large/],
+        a: "Big crowd? At 40+ guests the app will ask if you want a second Beer Runner — two bartenders keep the drinks flowing at big parties and weddings. The owner confirms the second-runner add-on for your booking, so book as normal and we'll sort it with you." }
+    ];
+    const HUMAN_RE = /\b(human|real person|actual person|real human|agent|representative|someone real|talk to a person|talk to someone|the owner|owner|jake|customer service)\b/;
+    const COMPLAINT_RE = /(refund me|my money back|money back|did ?n[o']t show|never showed|no[- ]show|did ?n[o']t receive|never came|did ?n[o']t come|did ?n[o']t arrive|never arrived|no service|did ?n[o']t get (my )?service|scam|fraud|charge ?back|lawsuit|terrible|awful|worst|unacceptable|not happy|complain|report a problem|i want to report)/;
+    const aiRespond = (user, text, st, replies) => {
+      const t = ' ' + text.toLowerCase() + ' ';
+      if (HUMAN_RE.test(t)) {
+        escalateThread(user, st, 'user asked for a human');
+        replies.push(aiSay(user.id, "No problem at all — you're in line for Customer Service. 🙋 Jake's team will reply right here in this chat, and they'll see everything we've talked about. Feel free to add any details while you wait."));
+        return;
+      }
+      if (COMPLAINT_RE.test(t)) {
+        escalateThread(user, st, 'complaint / refund / no-show report');
+        replies.push(aiSay(user.id, "I'm really sorry you're dealing with that. I've flagged this for Customer Service right away — you're in line, and Jake's team will check into it here. If this is about a booking where your runner didn't show: you can also file the no-service report straight from the order in My Orders — if the claim checks out, you're refunded in full and the runner is suspended."));
+        return;
+      }
+      let best = null, bestScore = 0;
+      for (const k of KB) {
+        let s = 0;
+        for (const re of k.re) if (re.test(t)) s++;
+        if (s > bestScore) { bestScore = s; best = k; }
+      }
+      if (best) {
+        st.misses = 0;
+        replies.push(aiSay(user.id, best.a));
+        return;
+      }
+      if (/^\s*(hi|hey|hello|yo|good (morning|afternoon|evening))\b/.test(text.toLowerCase())) {
+        st.misses = 0;
+        replies.push(aiSay(user.id, "Hi " + user.name.split(' ')[0] + "! 👋 I'm the BEERME Assistant — I can answer instantly about packages & prices, how booking works, cancellations, runner pay, ID verification and more. What can I do for you?"));
+        return;
+      }
+      if (/\b(thanks|thank you|thx|awesome|perfect|great|cool|nice one)\b/.test(t)) {
+        st.misses = 0;
+        replies.push(aiSay(user.id, "Anytime! 🍻 Anything else — packages, booking, cancellations — just ask. And if you ever need a human, just say the word."));
+        return;
+      }
+      st.misses = (st.misses || 0) + 1;
+      if (st.misses >= 2) {
+        escalateThread(user, st, 'assistant could not answer twice in a row');
+        replies.push(aiSay(user.id, "That one's beyond me too — I'm passing you to Customer Service now. 🙋 You're in line, and Jake's team will reply right here. Sorry I couldn't crack it!"));
+      } else {
+        replies.push(aiSay(user.id, "Hmm, I don't have an answer for that one. I know BEERME's packages & prices, booking, cancellation rules, runner pay, withdrawals and ID verification inside out — try me on one of those. Or just say 'human' and I'll bring in Customer Service."));
+      }
+    };
+
     if (url.pathname === '/support' && req.method === 'POST') {
       const b = await body(req);
       const text = String(b.text || '').trim();
@@ -306,20 +420,46 @@ const server = http.createServer(async (req, res) => {
       if (me.role === 'owner') {
         const target = DB.users.find(x => x.id === b.userId);
         if (!target) return send(res, 404, { error: 'user not found' });
-        const m = { id: uid('s'), userId: target.id, fromId: me.id, fromName: 'Customer Service', text, at: nowISO(), read: false };
-        DB.support.push(m); save(DB);
+        const m = supPush(target.id, me.id, 'Customer Service', 'owner', text);
+        const tst = supStateOf(target.id);
+        tst.mode = 'human'; tst.ownerReplied = true;   // once the owner replies, the thread stays human-handled until hand-back
+        save(DB);
         event(`Owner replied to ${target.name} in support.`);
-        return send(res, 201, { message: m });
+        return send(res, 201, { message: m, state: tst });
       }
-      const m = { id: uid('s'), userId: me.id, fromId: me.id, fromName: me.name, text, at: nowISO(), read: false };
-      DB.support.push(m); save(DB);
+      const m = supPush(me.id, me.id, me.name, 'user', text);
       event(`${me.name} (${me.role}) sent BEERME a support message: "${text.slice(0, 80)}"`);
-      return send(res, 201, { message: m });
+      const st = supStateOf(me.id);
+      const replies = [];
+      if (text.indexOf('DISPUTE') >= 0) {
+        /* No-service disputes start escalated: one AI acknowledgement, then Jake's. */
+        if (!st.dispute) {
+          st.dispute = true;
+          replies.push(aiSay(me.id, "🚩 Your no-service dispute is filed and flagged for Customer Service. Jake's team will check into it — if the claim is true, you'll be refunded in full. They'll reply right here."));
+        }
+        escalateThread(me, st, 'no-service dispute filed');
+      } else if (st.mode === 'ai' && !st.escalated) {
+        aiRespond(me, text, st, replies);
+      }
+      save(DB);
+      return send(res, 201, { message: m, replies, state: st });
     }
     if (url.pathname === '/support' && req.method === 'GET') {
       const all = DB.support || [];
-      if (me.role === 'owner') return send(res, 200, { support: all });
-      return send(res, 200, { support: all.filter(m => m.userId === me.id) });
+      if (me.role === 'owner') return send(res, 200, { support: all, states: DB.supportState || {} });
+      return send(res, 200, { support: all.filter(m => m.userId === me.id), state: supStateOf(me.id) });
+    }
+    if (url.pathname === '/support/handoff' && req.method === 'POST') {
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const b = await body(req);
+      const target = DB.users.find(x => x.id === b.userId);
+      if (!target) return send(res, 404, { error: 'user not found' });
+      const st = supStateOf(target.id);
+      st.mode = 'ai'; st.escalated = false; st.ownerReplied = false; st.misses = 0;
+      aiSay(target.id, "Hi again! 👋 The BEERME Assistant is back on this chat — ask me anything about packages, booking, cancellations, runner pay or verification, and I'll bring in Customer Service whenever you need a human.");
+      save(DB);
+      event(`Owner handed support for ${target.name} back to the BEERME Assistant.`);
+      return send(res, 200, { state: st });
     }
 
     if (url.pathname === '/orders' && req.method === 'GET') {
