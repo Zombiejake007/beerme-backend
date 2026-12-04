@@ -9,8 +9,9 @@
  *  - auto-complete if the customer doesn't confirm within 24h
  *  - runner pay: $12.98/hr (package hour ranges) + 100% of tips
  *  - per-order messages, star ratings both directions
- *  - every event is appended to events.jsonl (the owner outbox — a relay
- *    process emails these to Muse Mail so Jake gets alerted in chat)
+ *  - every event is appended to events.jsonl (the owner outbox) and, when
+ *    RESEND_API_KEY + OWNER_ALERT_EMAIL are set, emailed to the owner via
+ *    the Resend API (see the email block below)
  *
  * Run:  node server.js            (PORT env, default 8797)
  * Data: ./data.json               (created on first run, seeded owner)
@@ -35,6 +36,47 @@ const PACKAGES = {
   classic: { id: 'classic', name: 'The Classic Pour', hours: '4-5 hours', hrsMin: 4, hrsMax: 5, price: 390 },
   premium: { id: 'premium', name: 'The Full Bar Experience', hours: '7-8 hours', hrsMin: 7, hrsMax: 8, price: 580 }
 };
+
+/* ---- Email alerts (Resend HTTP API — zero-dependency, Node 18+ fetch) ----
+ * Env-gated: set RESEND_API_KEY + OWNER_ALERT_EMAIL to turn sending on.
+ *   RESEND_API_KEY    Resend API key (secret — never logged, never stored)
+ *   OWNER_ALERT_EMAIL inbox that receives an email for every owner event
+ *   MAIL_FROM         sender; default "BEERME <onboarding@resend.dev>" —
+ *                     Resend's shared test sender, which can only deliver
+ *                     to the Resend account's own email address until a
+ *                     sending domain is verified in Resend
+ *   RESEND_API_BASE   API base override (tests point this at a local stub)
+ * If the key or the owner address is unset, sending is fully disabled and
+ * all other behavior is unchanged — events still land in events.jsonl.
+ * Sending is fire-and-forget: a mail failure is logged, never thrown, and
+ * never blocks or fails the request that triggered the event. */
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+const OWNER_ALERT_EMAIL = process.env.OWNER_ALERT_EMAIL || '';
+const MAIL_FROM = process.env.MAIL_FROM || 'BEERME <onboarding@resend.dev>';
+const RESEND_API_BASE = (process.env.RESEND_API_BASE || 'https://api.resend.com').replace(/\/+$/, '');
+const EMAIL_ON = !!(RESEND_API_KEY && OWNER_ALERT_EMAIL);
+if (EMAIL_ON) console.log('email alerts: on (owner alerts to ' + OWNER_ALERT_EMAIL + ')');
+else console.log('email alerts: off');
+
+function sendEmail(to, subject, textBody) {
+  if (!EMAIL_ON) return;
+  fetch(RESEND_API_BASE + '/emails', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + RESEND_API_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: MAIL_FROM, to, subject, text: textBody })
+  }).then(async (r) => {
+    if (r.ok) { console.log('[email] sent to ' + to + ': ' + subject); return; }
+    let detail = 'HTTP ' + r.status;
+    try { const j = await r.json(); if (j && (j.message || j.name)) detail += ' - ' + (j.message || j.name); } catch (e) { /* keep the status only */ }
+    console.warn('[email] email to ' + to + ' failed: ' + detail);
+  }).catch((e) => {
+    console.warn('[email] email to ' + to + ' failed: ' + (e && e.message || e));
+  });
+}
+function ownerAlertSubject(text) {
+  const s = String(text).replace(/\s+/g, ' ').trim();
+  return '🍺 BEERME: ' + (s.length > 80 ? s.slice(0, 77) + '...' : s);
+}
 
 function uid(p) { return p + crypto.randomBytes(6).toString('hex'); }
 function nowISO() { return new Date().toISOString(); }
@@ -118,18 +160,26 @@ function save(db) { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 1)); }
 let DB = load();
 
 function event(text) {
-  const line = JSON.stringify({ at: nowISO(), text });
+  const at = nowISO();
+  const line = JSON.stringify({ at, text });
   fs.appendFileSync(EVENTS_FILE, line + '\n');
   console.log('[event]', text);
+  /* Owner alert email — every owner event also goes to Jake's inbox
+     (fire-and-forget; a no-op when email alerts are off). */
+  if (EMAIL_ON) sendEmail(OWNER_ALERT_EMAIL, ownerAlertSubject(text), text + '\n\n' + at + '\n— BEERME backend');
 }
 /* An event that also carries a full outbound email (recipient/subject/body)
-   in the same events.jsonl outbox. A mail relay reads these records and
-   delivers them; until a relay + mail provider are connected, the record
-   is the queued email — written the moment the triggering event happens. */
+   in the same events.jsonl outbox. The record is written the moment the
+   triggering event happens, and delivery to the recipient is attempted
+   immediately via Resend (see the email block above). With the default
+   test sender, delivery to most addresses fails until a domain is
+   verified — the failure is logged and the queued record stays the
+   source of truth. */
 function eventMail(type, to, subject, body, text) {
   const line = JSON.stringify({ at: nowISO(), type, email: { to, subject, body }, text });
   fs.appendFileSync(EVENTS_FILE, line + '\n');
   console.log('[event]', text);
+  if (EMAIL_ON) sendEmail(to, subject, body);
 }
 function runnerPay(o) {
   const p = PACKAGES[o.pkgId] || PACKAGES.classic;
