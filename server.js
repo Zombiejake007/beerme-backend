@@ -58,12 +58,14 @@ const EMAIL_ON = !!(RESEND_API_KEY && OWNER_ALERT_EMAIL);
 if (EMAIL_ON) console.log('email alerts: on (owner alerts to ' + OWNER_ALERT_EMAIL + ')');
 else console.log('email alerts: off');
 
-function sendEmail(to, subject, textBody) {
+function sendEmail(to, subject, textBody, htmlBody) {
   if (!EMAIL_ON) return;
+  const payload = { from: MAIL_FROM, to, subject, text: textBody };
+  if (htmlBody) payload.html = htmlBody;
   fetch(RESEND_API_BASE + '/emails', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + RESEND_API_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from: MAIL_FROM, to, subject, text: textBody })
+    body: JSON.stringify(payload)
   }).then(async (r) => {
     if (r.ok) { console.log('[email] sent to ' + to + ': ' + subject); return; }
     let detail = 'HTTP ' + r.status;
@@ -73,9 +75,56 @@ function sendEmail(to, subject, textBody) {
     console.warn('[email] email to ' + to + ' failed: ' + (e && e.message || e));
   });
 }
-function ownerAlertSubject(text) {
+function ownerAlertSummary(text) {
   const s = String(text).replace(/\s+/g, ' ').trim();
-  return '🍺 BEERME: ' + (s.length > 80 ? s.slice(0, 77) + '...' : s);
+  return s.length > 80 ? s.slice(0, 77) + '...' : s;
+}
+function ownerAlertSubject(text) {
+  return 'BEERME: ' + ownerAlertSummary(text);
+}
+
+/* ---- Branded HTML email template ----
+ * One shell for every email BEERME sends (owner alerts + user emails):
+ * dark premium card on a near-black page, blue→pink gradient accent bar,
+ * typographic BEERME wordmark (no hosted logo yet, so no external images),
+ * the message as clean paragraphs, and a muted footer. Table-based layout
+ * with all-inline styles so it renders in Gmail / Apple Mail / Outlook.
+ * The plain-text part is always sent alongside (see sendEmail callers) and
+ * keeps the original plain format for clients that don't render HTML. */
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function textToHtmlParagraphs(text) {
+  return String(text).split(/\n{2,}/).map(p =>
+    '<p style="margin:0 0 14px;">' + escapeHtml(p).replace(/\n/g, '<br>') + '</p>').join('');
+}
+function renderEmail({ headline, bodyText, kind }) {
+  const footer = kind === 'owner'
+    ? 'BEERME Owner Alert &bull; Tampa, FL &mdash; you&rsquo;re receiving this because alerts are on for your BEERME owner account.'
+    : 'BEERME &bull; Tampa, FL &mdash; We bring the bar to you &mdash; Parties &bull; Weddings &bull; Events.';
+  const font = "font-family:Arial,Helvetica,sans-serif;";
+  return '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0"></head>' +
+    '<body style="margin:0;padding:0;background-color:#0a0a16;">' +
+    '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#0a0a16;">' +
+    '<tr><td align="center" style="padding:28px 12px;">' +
+    '<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background-color:#14142a;border:1px solid #26264a;border-radius:12px;overflow:hidden;">' +
+    '<tr><td style="height:6px;line-height:6px;font-size:6px;background-color:#7c3aed;background:linear-gradient(90deg,#2563eb 0%,#7c3aed 50%,#ec4899 100%);">&nbsp;</td></tr>' +
+    '<tr><td style="padding:28px 36px 0;' + font + '">' +
+    '<div style="font-size:30px;font-weight:800;letter-spacing:3px;color:#ffffff;">BEERME</div>' +
+    '<div style="margin-top:5px;font-size:13px;letter-spacing:1px;color:#9a9ab5;">We bring the bar to you</div>' +
+    '</td></tr>' +
+    '<tr><td style="padding:22px 36px 0;' + font + '">' +
+    '<div style="font-size:20px;font-weight:700;line-height:1.35;color:#ffffff;">' + escapeHtml(headline) + '</div>' +
+    '</td></tr>' +
+    '<tr><td style="padding:14px 36px 10px;' + font + 'font-size:15px;line-height:1.65;color:#d9d9e6;">' +
+    textToHtmlParagraphs(bodyText) +
+    '</td></tr>' +
+    '<tr><td style="padding:14px 36px 30px;' + font + '">' +
+    '<div style="border-top:1px solid #26264a;padding-top:16px;font-size:12px;line-height:1.55;color:#8b8ba3;">' + footer + '</div>' +
+    '</td></tr>' +
+    '</table></td></tr></table></body></html>';
 }
 
 function uid(p) { return p + crypto.randomBytes(6).toString('hex'); }
@@ -165,8 +214,11 @@ function event(text) {
   fs.appendFileSync(EVENTS_FILE, line + '\n');
   console.log('[event]', text);
   /* Owner alert email — every owner event also goes to Jake's inbox
-     (fire-and-forget; a no-op when email alerts are off). */
-  if (EMAIL_ON) sendEmail(OWNER_ALERT_EMAIL, ownerAlertSubject(text), text + '\n\n' + at + '\n— BEERME backend');
+     (fire-and-forget; a no-op when email alerts are off). Plain-text part
+     keeps the original format; HTML part uses the branded template. */
+  if (EMAIL_ON) sendEmail(OWNER_ALERT_EMAIL, ownerAlertSubject(text),
+    text + '\n\n' + at + '\n— BEERME backend',
+    renderEmail({ kind: 'owner', headline: ownerAlertSummary(text), bodyText: text + '\n\n' + at }));
 }
 /* An event that also carries a full outbound email (recipient/subject/body)
    in the same events.jsonl outbox. The record is written the moment the
@@ -179,7 +231,8 @@ function eventMail(type, to, subject, body, text) {
   const line = JSON.stringify({ at: nowISO(), type, email: { to, subject, body }, text });
   fs.appendFileSync(EVENTS_FILE, line + '\n');
   console.log('[event]', text);
-  if (EMAIL_ON) sendEmail(to, subject, body);
+  if (EMAIL_ON) sendEmail(to, subject, body,
+    renderEmail({ kind: 'user', headline: subject, bodyText: body }));
 }
 function runnerPay(o) {
   const p = PACKAGES[o.pkgId] || PACKAGES.classic;
