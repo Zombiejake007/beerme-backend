@@ -38,15 +38,67 @@ const PACKAGES = {
 
 function uid(p) { return p + crypto.randomBytes(6).toString('hex'); }
 function nowISO() { return new Date().toISOString(); }
+
+/* ---- Runner SSN storage (1099-NEC tax prep) ----
+ * SSNs are NEVER stored or logged in plaintext. They are encrypted with
+ * AES-256-GCM (Node built-in crypto) and only the last 4 digits are kept in
+ * the clear for display. The full number is decrypted in exactly ONE place:
+ * the owner-only POST /admin/taxes/1099 generation endpoint.
+ * Key: process.env.SSN_ENC_KEY (32 bytes as hex or base64). If unset, an
+ * ephemeral in-memory key is generated at boot — SSNs collected in that mode
+ * will NOT survive a server restart (demo mode). */
+let SSN_KEY = null;
+(function initSsnKey() {
+  const raw = process.env.SSN_ENC_KEY || '';
+  if (raw) {
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) SSN_KEY = Buffer.from(raw, 'hex');
+    else {
+      const b = Buffer.from(raw, 'base64');
+      SSN_KEY = b.length === 32 ? b : crypto.createHash('sha256').update(raw).digest();
+    }
+  } else {
+    SSN_KEY = crypto.randomBytes(32);
+    console.warn('[BEERME] WARNING: SSN_ENC_KEY is not set — using an ephemeral in-memory key. Runner SSNs collected now will NOT survive a server restart (demo mode). Set SSN_ENC_KEY (32-byte hex/base64) before collecting real SSNs.');
+  }
+})();
+function encryptSSN(digits9) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', SSN_KEY, iv);
+  const data = Buffer.concat([cipher.update(String(digits9), 'utf8'), cipher.final()]);
+  return { iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
+}
+function decryptSSN(enc) {
+  const decipher = crypto.createDecipheriv('aes-256-gcm', SSN_KEY, Buffer.from(enc.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(enc.tag, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(enc.data, 'base64')), decipher.final()]).toString('utf8');
+}
+/* Accept "123-45-6789" or "123456789"; return the 9 digits or null if invalid. */
+function parseSSN(v) {
+  const d = String(v || '').replace(/\D/g, '');
+  if (d.length !== 9) return null;
+  if (/^(\d)\1{8}$/.test(d)) return null;            // all same digit
+  if (d.slice(0, 3) === '000' || d.slice(0, 3) === '666' || d.slice(0, 3) >= '900') return null;
+  if (d.slice(3, 5) === '00' || d.slice(5) === '0000') return null;
+  return d;
+}
+function fmtSSN(d) { return d.slice(0, 3) + '-' + d.slice(3, 5) + '-' + d.slice(5); }
 function load() {
-  try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) { /* seed below */ }
-  const db = {
-    users: [{ id: 'u_owner', role: 'owner', name: 'Jake (Owner)', email: 'owner@beerme.app',
-      pass: 'beerme123', verified: true, status: 'active', licenseStatus: 'n/a', licenseImg: '', photo: '', phone: '', createdAt: nowISO(),
-      licenseAi: { verdict: null, notes: '', checkedAt: null } }],
-    orders: [], messages: [], withdrawals: [], support: [], tokens: {}, seq: 1001
-  };
-  save(db); return db;
+  let db = null;
+  try { db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) { /* seed below */ }
+  if (!db) {
+    db = {
+      users: [{ id: 'u_owner', role: 'owner', name: 'Jake (Owner)', email: 'owner@beerme.app',
+        pass: 'beerme123', verified: true, status: 'active', licenseStatus: 'n/a', licenseImg: '', photo: '', phone: '', address: '', createdAt: nowISO(),
+        licenseAi: { verdict: null, notes: '', checkedAt: null } }],
+      orders: [], messages: [], withdrawals: [], support: [], tokens: {}, seq: 1001,
+      settings: { taxPayer: { name: 'BEERME', address: '', ein: '' } }
+    };
+    save(db);
+  }
+  /* Migrate older data files: guarantee the tax payer settings block exists. */
+  if (!db.settings) db.settings = {};
+  if (!db.settings.taxPayer) db.settings.taxPayer = { name: 'BEERME', address: '', ein: '' };
+  return db;
 }
 function save(db) { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 1)); }
 let DB = load();
@@ -97,7 +149,14 @@ function sweeps() {
 }
 setInterval(sweeps, 60000);
 
-function pubUser(u) { const { pass, verifyCode, ...rest } = u; return rest; }
+function pubUser(u) {
+  /* The encrypted SSN blob (ssnEnc) NEVER leaves the server. Callers only
+     ever see ssnLast4 + ssnOnFile. */
+  const { pass, verifyCode, ssnEnc, ...rest } = u;
+  rest.ssnLast4 = u.ssnLast4 || null;
+  rest.ssnOnFile = !!u.ssnEnc;
+  return rest;
+}
 function pubOrder(o) { return { ...o, runnerPay: runnerPay(o) }; }
 function auth(req) {
   const t = (req.headers.authorization || '').replace('Bearer ', '');
@@ -126,10 +185,21 @@ const server = http.createServer(async (req, res) => {
       const b = await body(req);
       if (!b.name || !b.email || !b.pass || !['customer', 'runner'].includes(b.role)) return send(res, 400, { error: 'name, email, pass, role (customer|runner) required' });
       if (DB.users.some(u => u.email === String(b.email).toLowerCase())) return send(res, 409, { error: 'email already registered' });
+      /* Beer Runners are 1099 independent contractors: an SSN is REQUIRED at
+         signup (used only to prepare their annual 1099-NEC). Customers are
+         never asked for one. The number is encrypted before it is stored —
+         plaintext never touches disk, logs or events. */
+      let ssnEnc = null, ssnLast4 = null;
+      if (b.role === 'runner') {
+        const digits = parseSSN(b.ssn);
+        if (!digits) return send(res, 400, { error: 'Beer Runners must provide a valid Social Security number (format 123-45-6789) — it is required for your 1099 tax form.' });
+        ssnEnc = encryptSSN(digits);
+        ssnLast4 = digits.slice(5);
+      }
       const u = { id: uid('u'), role: b.role, name: b.name, email: String(b.email).toLowerCase(), pass: b.pass,
         verified: false, status: 'active', verifyCode: String(Math.floor(100000 + Math.random() * 900000)),
-        licenseStatus: b.role === 'runner' ? 'none' : 'n/a', licenseImg: '', photo: '', phone: '', createdAt: nowISO(),
-        licenseAi: { verdict: null, notes: '', checkedAt: null } };
+        licenseStatus: b.role === 'runner' ? 'none' : 'n/a', licenseImg: '', photo: '', phone: '', address: '', createdAt: nowISO(),
+        licenseAi: { verdict: null, notes: '', checkedAt: null }, ssnEnc, ssnLast4 };
       DB.users.push(u); save(DB);
       event(`New ${u.role} signed up: ${u.name} (${u.email}) - verification pending.`);
       return send(res, 201, { user: pubUser(u), verifyCodeDemo: u.verifyCode });
@@ -161,6 +231,17 @@ const server = http.createServer(async (req, res) => {
       const b = await body(req);
       if (b.name) me.name = b.name;
       if (b.phone !== undefined) me.phone = b.phone;
+      if (b.address !== undefined) me.address = String(b.address).slice(0, 300);
+      if (b.ssn !== undefined) {
+        /* Runners who signed up before SSN collection can add it here (needed
+           for their 1099-NEC). Encrypted on arrival, same as at signup. */
+        if (me.role !== 'runner') return send(res, 403, { error: 'SSN is only collected from Beer Runners' });
+        const digits = parseSSN(b.ssn);
+        if (!digits) return send(res, 400, { error: 'That Social Security number doesn\'t look valid — use the format 123-45-6789.' });
+        me.ssnEnc = encryptSSN(digits);
+        me.ssnLast4 = digits.slice(5);
+        event(`Runner ${me.name} added their SSN for tax purposes (last 4 on file).`);
+      }
       if (b.photo !== undefined) me.photo = b.photo;
       if (b.payoutMethod !== undefined) me.payoutMethod = b.payoutMethod;
       if (b.payoutDetail !== undefined) me.payoutDetail = b.payoutDetail;
@@ -321,6 +402,7 @@ const server = http.createServer(async (req, res) => {
       const runners = DB.users.filter(x => x.role === 'runner')
         .map(r => ({ id: r.id, name: r.name, email: r.email, phone: r.phone || '', licenseStatus: r.licenseStatus,
           licenseImg: r.licenseImg || '', status: r.status || 'active', createdAt: r.createdAt || '',
+          ssnOnFile: !!r.ssnEnc, ssnLast4: r.ssnLast4 || null,
           licenseAi: r.licenseAi || { verdict: null, notes: '', checkedAt: null } }))
         .sort((a, b) => ((rank[a.licenseStatus] !== undefined ? rank[a.licenseStatus] : 4) - (rank[b.licenseStatus] !== undefined ? rank[b.licenseStatus] : 4)) || (a.createdAt < b.createdAt ? 1 : -1));
       return send(res, 200, { runners });
@@ -386,6 +468,66 @@ const server = http.createServer(async (req, res) => {
       r.licenseStatus = b.status === 'approved' ? 'approved' : 'rejected'; save(DB);
       event(`Owner ${r.licenseStatus} the license for runner ${r.name}.`);
       return send(res, 200, { user: pubUser(r) });
+    }
+
+    /* ---- Tax Center (owner only) ----
+     * Beer Runners are 1099 independent contractors. Earnings = COMPLETED
+     * orders (funds released) attributed to the year of the event date:
+     * hourly pay at the package midpoint + 100% of app tips. */
+    function runnerYearTotals(runnerId, year) {
+      const list = DB.orders.filter(o => o.runnerId === runnerId && o.status === 'completed' && !o.refunded
+        && String(o.date || '').slice(0, 4) === String(year));
+      const pay = list.reduce((s, o) => s + runnerPay(o).mid, 0);
+      const tips = list.reduce((s, o) => s + (o.tip || 0), 0);
+      return { jobs: list.length, pay: Math.round(pay * 100) / 100, tips: Math.round(tips * 100) / 100,
+        total: Math.round((pay + tips) * 100) / 100 };
+    }
+    if (url.pathname === '/admin/taxpayer' && req.method === 'POST') {
+      /* Owner edits the payer block printed on every 1099-NEC. */
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const b = await body(req);
+      if (!DB.settings) DB.settings = {};
+      if (!DB.settings.taxPayer) DB.settings.taxPayer = { name: 'BEERME', address: '', ein: '' };
+      if (b.name !== undefined) DB.settings.taxPayer.name = String(b.name).slice(0, 120);
+      if (b.address !== undefined) DB.settings.taxPayer.address = String(b.address).slice(0, 300);
+      if (b.ein !== undefined) DB.settings.taxPayer.ein = String(b.ein).slice(0, 20);
+      save(DB);
+      event('Owner updated the 1099 payer info (business name/address/EIN).');
+      return send(res, 200, { payer: DB.settings.taxPayer });
+    }
+    if (url.pathname === '/admin/taxes' && req.method === 'GET') {
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const year = parseInt(url.searchParams.get('year'), 10) || new Date().getFullYear();
+      const runners = DB.users.filter(x => x.role === 'runner').map(r => {
+        const t = runnerYearTotals(r.id, year);
+        return { runnerId: r.id, name: r.name, email: r.email, address: r.address || '',
+          ssnOnFile: !!r.ssnEnc, ssnLast4: r.ssnLast4 || null, jobs: t.jobs, pay: t.pay, tips: t.tips, total: t.total };
+      }).filter(r => r.jobs > 0);
+      const payer = (DB.settings && DB.settings.taxPayer) || { name: 'BEERME', address: '', ein: '' };
+      return send(res, 200, { year, payer, runners });
+    }
+    if (url.pathname === '/admin/taxes/1099' && req.method === 'POST') {
+      /* THE one place a full SSN is decrypted: owner-only 1099-NEC generation.
+         The TIN is returned in this response only — never logged, never in
+         any list endpoint. */
+      if (me.role !== 'owner') return send(res, 403, { error: 'owner only' });
+      const b = await body(req);
+      const r = DB.users.find(u => u.id === b.runnerId && u.role === 'runner');
+      if (!r) return send(res, 404, { error: 'no such runner' });
+      if (!r.ssnEnc) return send(res, 400, { error: 'no SSN on file for this runner — they must add it in their Account tab before a 1099 can be prepared' });
+      const year = parseInt(b.year, 10) || new Date().getFullYear();
+      const t = runnerYearTotals(r.id, year);
+      const payer = (DB.settings && DB.settings.taxPayer) || { name: 'BEERME', address: '', ein: '' };
+      const payload = {
+        form: '1099-NEC', taxYear: year,
+        payer: { name: payer.name, address: payer.address, tin: payer.ein },
+        recipient: { name: r.name, address: r.address || '', tin: fmtSSN(decryptSSN(r.ssnEnc)) },
+        boxes: { box1_nonemployee_compensation: t.total },
+        meta: { pay: t.pay, tips: t.tips, jobs: t.jobs, generatedAt: nowISO(),
+          note: 'Prepared by BEERME — file with the IRS by Jan 31 via your accountant or a 1099 filing service.' }
+      };
+      event(`1099-NEC prepared for ${r.name} (${year}): $${t.total.toFixed(2)}`);
+      return send(res, 200, payload);
     }
     return send(res, 404, { error: 'not found' });
   } catch (e) {
